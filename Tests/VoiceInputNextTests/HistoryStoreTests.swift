@@ -29,5 +29,11 @@ struct HistoryStoreTests {
         #expect(reloaded.entries.isEmpty)
         let reloadedAfterClear = HistoryStore(fileURL: fileURL, maxEntries: 3)
         #expect(reloadedAfterClear.entries.isEmpty)
+
+        reloaded.append(text: "隐私测试", locale: "zh-CN")
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+        reloaded.purgeFromDisk()
+        #expect(reloaded.entries.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
     }
 }

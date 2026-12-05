@@ -29,10 +29,10 @@ public final class HistoryStore: @unchecked Sendable {
             .appendingPathComponent("history.json")
     }
 
-    public init(fileURL: URL = defaultURL(), maxEntries: Int = 10) {
+    public init(fileURL: URL = defaultURL(), maxEntries: Int = 10, loadExisting: Bool = true) {
         self.fileURL = fileURL
         self.maxEntries = max(1, maxEntries)
-        self.entries = Self.load(from: fileURL)
+        self.entries = loadExisting ? Self.load(from: fileURL) : []
     }
 
     @discardableResult
@@ -56,6 +56,12 @@ public final class HistoryStore: @unchecked Sendable {
     public func clear() {
         entries.removeAll()
         persist()
+    }
+
+    /// Clears all in-memory history and deletes the persisted JSON file from disk.
+    public func purgeFromDisk() {
+        entries.removeAll()
+        try? FileManager.default.removeItem(at: fileURL)
     }
 
     private func persist() {

@@ -20,6 +20,8 @@ final class HotkeyListener: @unchecked Sendable {
     private var runLoopSource: CFRunLoopSource?
     private var fnIsDown = false
 
+    var isActive: Bool { eventTap != nil }
+
     // 63 = standard macOS kVK_Function; 179 = Globe/Fn on some Apple Magic Keyboards.
     private static let fnKeyCodes: Set<Int64> = [63, 179]
     private static let escKeyCode: Int64 = 53
@@ -103,7 +105,7 @@ final class HotkeyListener: @unchecked Sendable {
             }
 
             if fnIsDown {
-                hotkeyLog.debug("fn_chord_key keyCode=\(keyCode, privacy: .public)")
+                hotkeyLog.debug("fn_chord_cancelled")
                 onOtherKeyWhileFnHeld?()
             }
             return event

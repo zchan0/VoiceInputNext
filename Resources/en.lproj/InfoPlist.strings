@@ -1,0 +1,3 @@
+/* Localized permission descriptions (English) */
+"NSMicrophoneUsageDescription" = "VoiceInputNext accesses your microphone only while you hold or toggle Fn to capture speech for 100% on-device recognition. No audio is saved or uploaded.";
+"NSSpeechRecognitionUsageDescription" = "VoiceInputNext uses Apple's on-device SpeechAnalyzer to transcribe your voice locally on your Mac with zero cloud uploads.";

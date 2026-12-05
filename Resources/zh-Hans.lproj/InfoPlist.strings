@@ -1,0 +1,3 @@
+/* 本地化权限说明（简体中文） */
+"NSMicrophoneUsageDescription" = "VoiceInputNext 仅在你按下 Fn 说话时采集麦克风音频，全程在本地离线识别，不保存录音、不上传云端。";
+"NSSpeechRecognitionUsageDescription" = "VoiceInputNext 使用 macOS 原生本地 SpeechAnalyzer 在本机离线转写语音，不上传任何语音数据。";

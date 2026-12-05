@@ -1,18 +1,17 @@
-import AVFoundation
 import Cocoa
 import OSLog
-import Speech
 import VoiceInputNextCore
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let logger = Logger(subsystem: "com.voiceinputnext.app", category: "App")
 
-    private let settings = AppSettings()
+    private let settings: AppSettings
     private let speechEngine: any SpeechEngine = AppleSpeechAnalyzerEngine()
     private let postProcessor: any TextPostProcessor = DefaultTextPostProcessor()
-    private let historyStore = HistoryStore(maxEntries: 10)
+    private let historyStore: HistoryStore
     private let hotkeyListener = HotkeyListener()
+    private let permissionManager = PermissionManager()
     private let textInjector = TextInjector()
     private let audioMuter = SystemAudioMuter()
     private let soundFeedback = SoundFeedback()
@@ -20,9 +19,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var stateMachine = HotkeyStateMachine(holdThreshold: 0.35)
     private var statusItem: NSStatusItem!
-    private var accessibilityReady = false
-    private var hasShownAccessibilityPrompt = false
-    private var accessibilityPollTask: Task<Void, Never>?
+    private let statusMenu = NSMenu()
+    private var eventTapActive = false
 
     // Recording session lifecycle guards
     private var sessionToken: UInt64 = 0
@@ -31,14 +29,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hasReceivedSpeechText = false
     private var currentDictionary: PersonalDictionary = .empty
 
+    override init() {
+        let settings = AppSettings()
+        self.settings = settings
+        self.historyStore = HistoryStore(maxEntries: 10, loadExisting: settings.saveHistoryEnabled)
+        super.init()
+    }
+
     // MARK: - App Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         currentDictionary = PersonalDictionary.loadOrCreate()
         setupStatusBar()
         wireHotkeys()
-        requestPermissions()
-        refreshHotkeyListener(promptIfDenied: true)
+        permissionManager.requestStartupPermissions(
+            tryStartHotkey: { [weak self] in
+                self?.ensureHotkeyListenerStarted() ?? false
+            },
+            onStateChanged: { [weak self] in
+                self?.refreshPermissionUI()
+            }
+        )
 
         NotificationCenter.default.addObserver(
             self,
@@ -57,7 +68,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleAppDidBecomeActive() {
-        refreshHotkeyListener(promptIfDenied: false)
+        _ = ensureHotkeyListenerStarted()
+        refreshPermissionUI()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        _ = ensureHotkeyListenerStarted()
+        rebuildMenu()
+        updateStatusIcon()
     }
 
     // MARK: - Hotkey Wiring
@@ -104,9 +122,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeyListener.onAvailabilityChanged = { [weak self] available in
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.accessibilityReady = available
-                self.rebuildMenu()
-                self.updateStatusIcon()
+                self.eventTapActive = available
+                self.refreshPermissionUI()
             }
         }
     }
@@ -133,10 +150,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Recording Orchestration
 
     private func beginRecording() {
-        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        guard micStatus == .authorized else {
+        let ready = permissionManager.ensureRecordingPermissionsReady(
+            eventTapActive: eventTapActive,
+            tryStartHotkey: { [weak self] in
+                self?.ensureHotkeyListenerStarted() ?? false
+            },
+            onStateChanged: { [weak self] in
+                self?.refreshPermissionUI()
+            }
+        )
+        guard ready else {
             stateMachine.handleSessionEnded()
-            promptMicrophonePermission(status: micStatus)
             return
         }
 
@@ -241,7 +265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let postContext = PostProcessContext(
             localeIdentifier: settings.language,
             enablePausePunctuation: settings.pausePunctuationEnabled,
-            pauseThresholdSeconds: 0.55,
+            pauseThresholdSeconds: settings.pauseThresholdSeconds,
             enablePanguSpacing: settings.panguSpacingEnabled,
             dictionary: dictionary
         )
@@ -280,8 +304,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.capsule.dismiss()
 
                 if !finalText.isEmpty {
-                    self.historyStore.append(text: finalText, locale: locale)
-                    self.rebuildMenu()
+                    if self.settings.saveHistoryEnabled {
+                        self.historyStore.append(text: finalText, locale: locale)
+                        self.rebuildMenu()
+                    }
                     self.textInjector.inject(finalText)
                 }
             } catch {
@@ -321,12 +347,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusMenu.delegate = self
+        statusItem.menu = statusMenu
         updateStatusIcon()
         rebuildMenu()
     }
 
     private func updateStatusIcon() {
         guard let button = statusItem?.button else { return }
+        let permissions = permissionManager.snapshot(eventTapActive: eventTapActive)
         let symbolName: String
         switch stateMachine.state {
         case .pressingFromIdle:
@@ -336,7 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .finishing:
             symbolName = "ellipsis.circle"
         case .idle, .suppressedUntilFnUp:
-            symbolName = accessibilityReady ? "waveform" : "exclamationmark.triangle"
+            symbolName = permissions.allGranted ? "waveform" : "exclamationmark.triangle"
         }
         let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "VoiceInputNext")
         image?.isTemplate = true
@@ -344,8 +373,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func rebuildMenu() {
-        let menu = NSMenu()
+        let menu = statusMenu
+        menu.removeAllItems()
 
+        let permissions = permissionManager.snapshot(eventTapActive: eventTapActive)
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "dev"
         let header = NSMenuItem(title: "VoiceInputNext \(version) (\(build))", action: nil, keyEquivalent: "")
@@ -356,57 +387,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hint.isEnabled = false
         menu.addItem(hint)
 
-        if !accessibilityReady {
+        if !permissions.missingPermissions.isEmpty {
             menu.addItem(NSMenuItem.separator())
-            let grant = NSMenuItem(
-                title: "⚠️ 授予辅助功能权限（启用全局 Fn）",
-                action: #selector(openAccessibilitySettings),
-                keyEquivalent: ""
-            )
-            grant.target = self
-            menu.addItem(grant)
+            for kind in permissions.missingPermissions {
+                let grant = NSMenuItem(
+                    title: "⚠️ 授予「\(kind.displayName)」权限（\(kind.shortRequirement)）",
+                    action: #selector(handlePermissionMenuItem(_:)),
+                    keyEquivalent: ""
+                )
+                grant.target = self
+                grant.representedObject = kind
+                menu.addItem(grant)
+            }
         }
 
         menu.addItem(NSMenuItem.separator())
 
         // Recent history (quick copy)
-        if let latest = historyStore.latest {
-            let preview = Self.truncatedPreview(latest.text, maxLength: 26)
-            let copyLast = NSMenuItem(
-                title: "复制上一条：\(preview)",
-                action: #selector(copyHistoryEntry(_:)),
-                keyEquivalent: ""
-            )
-            copyLast.target = self
-            copyLast.representedObject = latest.text
-            menu.addItem(copyLast)
-        }
-
-        let historyMenuItem = NSMenuItem(title: "最近记录（最多 10 条）", action: nil, keyEquivalent: "")
-        let historySubmenu = NSMenu()
-        if historyStore.entries.isEmpty {
-            let empty = NSMenuItem(title: "暂无记录", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            historySubmenu.addItem(empty)
-        } else {
-            let formatter = DateFormatter()
-            formatter.dateFormat = "HH:mm"
-            for entry in historyStore.entries {
-                let time = formatter.string(from: entry.timestamp)
-                let title = "[\(time)] \(Self.truncatedPreview(entry.text, maxLength: 36))"
-                let item = NSMenuItem(title: title, action: #selector(copyHistoryEntry(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = entry.text
-                item.toolTip = entry.text
-                historySubmenu.addItem(item)
+        if settings.saveHistoryEnabled {
+            if let latest = historyStore.latest {
+                let preview = Self.truncatedPreview(latest.text, maxLength: 26)
+                let copyLast = NSMenuItem(
+                    title: "复制上一条：\(preview)",
+                    action: #selector(copyHistoryEntry(_:)),
+                    keyEquivalent: ""
+                )
+                copyLast.target = self
+                copyLast.representedObject = latest.text
+                menu.addItem(copyLast)
             }
-            historySubmenu.addItem(NSMenuItem.separator())
-            let clearItem = NSMenuItem(title: "清空历史", action: #selector(clearHistory), keyEquivalent: "")
-            clearItem.target = self
-            historySubmenu.addItem(clearItem)
+
+            let historyMenuItem = NSMenuItem(title: "最近记录（最多 10 条）", action: nil, keyEquivalent: "")
+            let historySubmenu = NSMenu()
+            if historyStore.entries.isEmpty {
+                let empty = NSMenuItem(title: "暂无记录", action: nil, keyEquivalent: "")
+                empty.isEnabled = false
+                historySubmenu.addItem(empty)
+            } else {
+                let formatter = DateFormatter()
+                formatter.dateFormat = "HH:mm"
+                for entry in historyStore.entries {
+                    let time = formatter.string(from: entry.timestamp)
+                    let title = "[\(time)] \(Self.truncatedPreview(entry.text, maxLength: 36))"
+                    let item = NSMenuItem(title: title, action: #selector(copyHistoryEntry(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = entry.text
+                    item.toolTip = entry.text
+                    historySubmenu.addItem(item)
+                }
+                historySubmenu.addItem(NSMenuItem.separator())
+                let clearItem = NSMenuItem(title: "清空历史", action: #selector(clearHistory), keyEquivalent: "")
+                clearItem.target = self
+                historySubmenu.addItem(clearItem)
+            }
+            historyMenuItem.submenu = historySubmenu
+            menu.addItem(historyMenuItem)
+        } else {
+            let disabledItem = NSMenuItem(title: "最近记录（已关闭本地保存）", action: nil, keyEquivalent: "")
+            disabledItem.isEnabled = false
+            menu.addItem(disabledItem)
         }
-        historyMenuItem.submenu = historySubmenu
-        menu.addItem(historyMenuItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -436,14 +476,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         engineItem.submenu = engineMenu
         menu.addItem(engineItem)
 
+        // Pause punctuation submenu
+        let pauseSummary: String
+        if settings.pausePunctuationEnabled {
+            pauseSummary = String(format: "停顿自动断句（%.2fs）", settings.pauseThresholdSeconds)
+        } else {
+            pauseSummary = "停顿自动断句（已关闭）"
+        }
+        let pauseItem = NSMenuItem(title: pauseSummary, action: nil, keyEquivalent: "")
+        let pauseMenu = NSMenu()
+
+        let pauseOffItem = NSMenuItem(title: "关闭", action: #selector(disablePausePunctuation), keyEquivalent: "")
+        pauseOffItem.target = self
+        pauseOffItem.state = settings.pausePunctuationEnabled ? .off : .on
+        pauseMenu.addItem(pauseOffItem)
+        pauseMenu.addItem(NSMenuItem.separator())
+
+        for preset in AppSettings.pauseThresholdPresets {
+            let item = NSMenuItem(
+                title: preset.label,
+                action: #selector(selectPauseThreshold(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = preset.seconds
+            let isSelected = settings.pausePunctuationEnabled
+                && abs(settings.pauseThresholdSeconds - preset.seconds) < 0.01
+            item.state = isSelected ? .on : .off
+            pauseMenu.addItem(item)
+        }
+        pauseItem.submenu = pauseMenu
+        menu.addItem(pauseItem)
+
         menu.addItem(NSMenuItem.separator())
 
         // Toggles
-        menu.addItem(makeToggleItem(
-            title: "停顿自动断句（时间戳）",
-            isOn: settings.pausePunctuationEnabled,
-            action: #selector(togglePausePunctuation)
-        ))
         menu.addItem(makeToggleItem(
             title: "中英文间自动加空格",
             isOn: settings.panguSpacingEnabled,
@@ -459,17 +526,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isOn: settings.muteMediaWhileRecording,
             action: #selector(toggleMuteMedia)
         ))
+        menu.addItem(makeToggleItem(
+            title: "保存最近 10 条历史（本地）",
+            isOn: settings.saveHistoryEnabled,
+            action: #selector(toggleSaveHistory)
+        ))
 
         let dictItem = NSMenuItem(title: "编辑个人词典 (dictionary.json)…", action: #selector(openDictionaryFile), keyEquivalent: "")
         dictItem.target = self
         menu.addItem(dictItem)
 
+        // Permissions status submenu
+        let permItem = NSMenuItem(
+            title: permissions.allGranted ? "权限状态（全部就绪）" : "权限状态（缺少 \(permissions.missingPermissions.count) 项）",
+            action: nil,
+            keyEquivalent: ""
+        )
+        let permMenu = NSMenu()
+        for kind in PermissionKind.allCases {
+            let state = permissions.state(for: kind)
+            let item = NSMenuItem(
+                title: "\(kind.displayName)：\(state.badge)",
+                action: state.isAuthorized ? nil : #selector(handlePermissionMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = kind
+            item.isEnabled = !state.isAuthorized
+            permMenu.addItem(item)
+        }
+        permMenu.addItem(NSMenuItem.separator())
+        let recheckItem = NSMenuItem(title: "重新检查权限", action: #selector(recheckPermissions), keyEquivalent: "")
+        recheckItem.target = self
+        permMenu.addItem(recheckItem)
+        permItem.submenu = permMenu
+        menu.addItem(permItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let quitItem = NSMenuItem(title: "退出 VoiceInputNext", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quitItem)
-
-        statusItem.menu = menu
     }
 
     private func makeToggleItem(title: String, isOn: Bool, action: Selector) -> NSMenuItem {
@@ -512,8 +608,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildMenu()
     }
 
-    @objc private func togglePausePunctuation() {
-        settings.pausePunctuationEnabled.toggle()
+    @objc private func disablePausePunctuation() {
+        settings.pausePunctuationEnabled = false
+        rebuildMenu()
+    }
+
+    @objc private func selectPauseThreshold(_ sender: NSMenuItem) {
+        guard let seconds = sender.representedObject as? Double else { return }
+        settings.pausePunctuationEnabled = true
+        settings.pauseThresholdSeconds = seconds
         rebuildMenu()
     }
 
@@ -535,81 +638,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildMenu()
     }
 
+    @objc private func toggleSaveHistory() {
+        settings.saveHistoryEnabled.toggle()
+        if !settings.saveHistoryEnabled {
+            historyStore.purgeFromDisk()
+        }
+        rebuildMenu()
+    }
+
     @objc private func openDictionaryFile() {
         let url = PersonalDictionary.defaultURL()
         _ = PersonalDictionary.loadOrCreate(at: url)
         NSWorkspace.shared.open(url)
     }
 
-    @objc private func openAccessibilitySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
+    @objc private func handlePermissionMenuItem(_ sender: NSMenuItem) {
+        guard let kind = sender.representedObject as? PermissionKind else { return }
+        permissionManager.promptForPermission(
+            kind,
+            eventTapActive: eventTapActive,
+            tryStartHotkey: { [weak self] in
+                self?.ensureHotkeyListenerStarted() ?? false
+            },
+            onStateChanged: { [weak self] in
+                self?.refreshPermissionUI()
+            }
+        )
+    }
+
+    @objc private func recheckPermissions() {
+        _ = ensureHotkeyListenerStarted()
+        refreshPermissionUI()
+    }
+
+    // MARK: - Permissions & Hotkey Helpers
+
+    @discardableResult
+    private func ensureHotkeyListenerStarted() -> Bool {
+        if hotkeyListener.isActive {
+            eventTapActive = true
+            return true
         }
-        scheduleAccessibilityPoll()
-    }
-
-    // MARK: - Permissions
-
-    private func requestPermissions() {
-        Task {
-            _ = await AVCaptureDevice.requestAccess(for: .audio)
-        }
-        Self.requestSpeechAuthorizationNonisolated()
-    }
-
-    /// Invokes `SFSpeechRecognizer.requestAuthorization` outside `@MainActor` so Swift 6
-    /// does not insert a main-queue isolation assertion when TCC replies on a background queue.
-    private nonisolated static func requestSpeechAuthorizationNonisolated() {
-        SFSpeechRecognizer.requestAuthorization { _ in }
-    }
-
-    private func refreshHotkeyListener(promptIfDenied: Bool) {
         let ok = hotkeyListener.start()
-        if !ok && promptIfDenied && !hasShownAccessibilityPrompt {
-            hasShownAccessibilityPrompt = true
-            let alert = NSAlert()
-            alert.messageText = "需要辅助功能权限"
-            alert.informativeText = "VoiceInputNext 需要辅助功能权限来全局监听 Fn 键并将识别结果自动输入到光标位置。请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 VoiceInputNext。"
-            alert.addButton(withTitle: "打开系统设置")
-            alert.addButton(withTitle: "稍后")
-            if alert.runModal() == .alertFirstButtonReturn {
-                openAccessibilitySettings()
-            }
-        }
+        eventTapActive = ok
+        return ok
     }
 
-    private func promptMicrophonePermission(status: AVAuthorizationStatus) {
-        let alert = NSAlert()
-        alert.messageText = "需要麦克风权限"
-        if status == .notDetermined {
-            alert.informativeText = "VoiceInputNext 需要访问麦克风才能进行本地语音识别。"
-            alert.addButton(withTitle: "授权")
-            alert.addButton(withTitle: "取消")
-            if alert.runModal() == .alertFirstButtonReturn {
-                Task {
-                    _ = await AVCaptureDevice.requestAccess(for: .audio)
-                }
-            }
-        } else {
-            alert.informativeText = "请在「系统设置 → 隐私与安全性 → 麦克风」中允许 VoiceInputNext 访问麦克风。"
-            alert.addButton(withTitle: "打开系统设置")
-            alert.addButton(withTitle: "取消")
-            if alert.runModal() == .alertFirstButtonReturn,
-               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
-                NSWorkspace.shared.open(url)
-            }
-        }
-    }
-
-    private func scheduleAccessibilityPoll() {
-        accessibilityPollTask?.cancel()
-        accessibilityPollTask = Task { @MainActor [weak self] in
-            for _ in 0..<15 {
-                try? await Task.sleep(for: .seconds(1))
-                guard let self, !Task.isCancelled else { return }
-                self.refreshHotkeyListener(promptIfDenied: false)
-                if self.accessibilityReady { return }
-            }
-        }
+    private func refreshPermissionUI() {
+        updateStatusIcon()
+        rebuildMenu()
     }
 }

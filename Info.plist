@@ -16,14 +16,21 @@
     <string>APPL</string>
     <key>CFBundleExecutable</key>
     <string>VoiceInputNext</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>zh-Hans</string>
+    </array>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>VoiceInputNext needs microphone access to capture your voice for on-device speech recognition.</string>
+    <string>VoiceInputNext accesses your microphone only while you hold or toggle Fn to capture speech for 100% on-device recognition. No audio is saved or uploaded.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>VoiceInputNext uses Apple's on-device SpeechAnalyzer to transcribe your voice locally.</string>
+    <string>VoiceInputNext uses Apple's on-device SpeechAnalyzer to transcribe your voice locally on your Mac with zero cloud uploads.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>

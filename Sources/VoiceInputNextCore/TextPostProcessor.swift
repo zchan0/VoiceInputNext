@@ -9,22 +9,28 @@ public protocol TextPostProcessor: Sendable {
 }
 
 public struct PostProcessContext: Sendable, Equatable {
+    public static let defaultPauseThresholdSeconds: Double = 0.90
+    public static let defaultMinClauseCharactersBeforePause: Int = 3
+
     public var localeIdentifier: String
     public var enablePausePunctuation: Bool
     public var pauseThresholdSeconds: Double
+    public var minClauseCharactersBeforePause: Int
     public var enablePanguSpacing: Bool
     public var dictionary: PersonalDictionary
 
     public init(
         localeIdentifier: String = "zh-CN",
         enablePausePunctuation: Bool = true,
-        pauseThresholdSeconds: Double = 0.55,
+        pauseThresholdSeconds: Double = PostProcessContext.defaultPauseThresholdSeconds,
+        minClauseCharactersBeforePause: Int = PostProcessContext.defaultMinClauseCharactersBeforePause,
         enablePanguSpacing: Bool = true,
         dictionary: PersonalDictionary = .empty
     ) {
         self.localeIdentifier = localeIdentifier
         self.enablePausePunctuation = enablePausePunctuation
         self.pauseThresholdSeconds = pauseThresholdSeconds
+        self.minClauseCharactersBeforePause = minClauseCharactersBeforePause
         self.enablePanguSpacing = enablePanguSpacing
         self.dictionary = dictionary
     }
@@ -47,7 +53,8 @@ public struct DefaultTextPostProcessor: TextPostProcessor, Sendable {
         if context.enablePausePunctuation && !result.tokens.isEmpty {
             text = Self.assembleWithPausePunctuation(
                 tokens: result.tokens,
-                pauseThreshold: context.pauseThresholdSeconds
+                pauseThreshold: context.pauseThresholdSeconds,
+                minClauseCharacters: context.minClauseCharactersBeforePause
             )
         } else {
             text = result.text
@@ -66,7 +73,8 @@ public struct DefaultTextPostProcessor: TextPostProcessor, Sendable {
 
     static func assembleWithPausePunctuation(
         tokens: [TimedToken],
-        pauseThreshold: Double
+        pauseThreshold: Double,
+        minClauseCharacters: Int = PostProcessContext.defaultMinClauseCharactersBeforePause
     ) -> String {
         guard !tokens.isEmpty else { return "" }
 
@@ -82,7 +90,8 @@ public struct DefaultTextPostProcessor: TextPostProcessor, Sendable {
                let start = token.startSeconds,
                (start - prev) >= pauseThreshold,
                !endsWithPunctuation(output),
-               !startsWithPunctuation(piece) {
+               !startsWithPunctuation(piece),
+               clauseLengthSinceLastPunctuation(in: output) >= minClauseCharacters {
                 let leftCJK = lastNonWhitespaceScalar(in: output).map(isCJK) ?? false
                 let rightCJK = firstNonWhitespaceScalar(in: piece).map(isCJK) ?? false
                 if leftCJK || rightCJK {
@@ -189,6 +198,19 @@ public struct DefaultTextPostProcessor: TextPostProcessor, Sendable {
     private static func startsWithPunctuation(_ s: String) -> Bool {
         guard let scalar = firstNonWhitespaceScalar(in: s) else { return false }
         return punctuationSet.contains(scalar)
+    }
+
+    private static func clauseLengthSinceLastPunctuation(in s: String) -> Int {
+        var count = 0
+        for scalar in s.unicodeScalars.reversed() {
+            if punctuationSet.contains(scalar) || scalar == "\n" {
+                break
+            }
+            if !CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                count += 1
+            }
+        }
+        return count
     }
 
     private static func firstNonWhitespaceScalar(in s: String) -> Unicode.Scalar? {

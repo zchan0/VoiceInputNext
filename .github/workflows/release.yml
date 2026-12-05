@@ -1,0 +1,205 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0; empty = read from Info.plist)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Package & Publish Release
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          sw_vers
+          swift --version
+          xcodebuild -version
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          else
+            if [[ -n "${INPUT_VERSION}" ]]; then
+              VERSION="${INPUT_VERSION#v}"
+            else
+              VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
+            fi
+            TAG="v${VERSION}"
+          fi
+
+          PRERELEASE="false"
+          if [[ "${INPUT_PRERELEASE}" == "true" || "${VERSION}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          BUILD_NUMBER="$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}"
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build=${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+          echo "Resolved tag=${TAG}, version=${VERSION}, build=${BUILD_NUMBER}, prerelease=${PRERELEASE}"
+
+      - name: Configure signing & notarization (optional secrets)
+        id: sign
+        env:
+          DEVELOPER_ID_CERT_BASE64: ${{ secrets.DEVELOPER_ID_CERT_BASE64 }}
+          DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [[ -n "${DEVELOPER_ID_CERT_BASE64}" && -n "${DEVELOPER_ID_CERT_PASSWORD}" ]]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/voiceinputnext-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
+
+            echo "${DEVELOPER_ID_CERT_BASE64}" | base64 --decode > "${CERT_PATH}"
+
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${CERT_PATH}" -P "${DEVELOPER_ID_CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain
+
+            rm -f "${CERT_PATH}"
+            echo "keychain=${KEYCHAIN_PATH}" >> "$GITHUB_OUTPUT"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+
+            if [[ -n "${APPLE_ID}" && -n "${APPLE_TEAM_ID}" && -n "${APPLE_APP_PASSWORD}" ]]; then
+              echo "notarize=true" >> "$GITHUB_OUTPUT"
+              echo "Configured Developer ID signing + Apple notarization."
+            else
+              echo "notarize=false" >> "$GITHUB_OUTPUT"
+              echo "Configured Developer ID signing (notarization secrets not set)."
+            fi
+          else
+            echo "mode=adhoc" >> "$GITHUB_OUTPUT"
+            echo "notarize=false" >> "$GITHUB_OUTPUT"
+            echo "No Developer ID secrets configured; using ad-hoc signing."
+          fi
+
+      - name: Build and package (.app / .dmg / .zip)
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          ARGS=(
+            --version "${{ steps.meta.outputs.version }}"
+            --build "${{ steps.meta.outputs.build }}"
+            --arch arm64
+            --sign "${{ steps.sign.outputs.mode }}"
+            --out dist
+          )
+          if [[ "${{ steps.sign.outputs.notarize }}" == "true" ]]; then
+            ARGS+=(--notarize)
+          fi
+          ./scripts/package.sh "${ARGS[@]}"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoiceInputNext-${{ steps.meta.outputs.version }}-arm64
+          path: |
+            dist/VoiceInputNext-${{ steps.meta.outputs.version }}-arm64.dmg
+            dist/VoiceInputNext-${{ steps.meta.outputs.version }}-arm64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          NOTARIZED: ${{ steps.sign.outputs.notarize }}
+        run: |
+          DMG="dist/VoiceInputNext-${VERSION}-arm64.dmg"
+          ZIP="dist/VoiceInputNext-${VERSION}-arm64.zip"
+          SUMS="dist/SHA256SUMS.txt"
+
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat > "${NOTES_FILE}" <<EOF
+          ### 系统要求
+          - macOS 26.0+（Apple Silicon / arm64）
+
+          ### 安装方式
+          1. 下载 \`VoiceInputNext-${VERSION}-arm64.dmg\`，打开后将 **VoiceInputNext.app** 拖入 **Applications**。
+          2. 首次启动请按引导授予 **麦克风**、**语音识别** 与 **辅助功能** 权限（所有识别均 100% 本地完成，不上传云端）。
+          EOF
+
+          if [[ "${NOTARIZED}" != "true" ]]; then
+            cat >> "${NOTES_FILE}" <<'EOF'
+
+          > **未公证版本提示**：当前构建采用 Ad-hoc 签名，首次打开若 macOS 提示“无法验证开发者”或“已损坏”，在终端执行一次以下命令即可正常启动：
+          > ```sh
+          > xattr -cr /Applications/VoiceInputNext.app
+          > ```
+          EOF
+          else
+            cat >> "${NOTES_FILE}" <<'EOF'
+
+          > 本版本已通过 Apple Developer ID 签名与公证（Notarized）。
+          EOF
+          fi
+
+          cat >> "${NOTES_FILE}" <<EOF
+
+          ### 校验和（SHA-256）
+          \`\`\`
+          $(cat "${SUMS}")
+          \`\`\`
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading updated assets..."
+            gh release upload "${TAG}" "${DMG}" "${ZIP}" "${SUMS}" --clobber
+          else
+            CREATE_ARGS=(
+              "${TAG}"
+              "${DMG}" "${ZIP}" "${SUMS}"
+              --title "VoiceInputNext ${TAG}"
+              --notes-file "${NOTES_FILE}"
+              --generate-notes
+            )
+            if [[ "${PRERELEASE}" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+              CREATE_ARGS+=(--target "${GITHUB_SHA}")
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+          fi
+
+      - name: Clean up temporary signing keychain
+        if: always() && steps.sign.outputs.keychain != ''
+        run: |
+          security delete-keychain "${{ steps.sign.outputs.keychain }}" || true
