@@ -1,0 +1,29 @@
+# SwiftPM & Xcode build outputs
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+*.xcuserdata
+*.xcuserstate
+Package.resolved
+
+# macOS clutter
+.DS_Store
+._*
+
+# Local runtime data & recordings (never commit)
+*.wav
+*.m4a
+*.mp3
+*.caf
+*.sqlite
+*.sqlite-*
+history.json
+dictionary.json
+
+# Agent / editor metadata & secrets
+.env
+.env.*
+.claude/
+sessions/
